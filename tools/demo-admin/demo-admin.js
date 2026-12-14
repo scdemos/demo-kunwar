@@ -1,20 +1,30 @@
 // Demo admin app (opened from da.live, demo admins only).
 // Backup and reset run here with the admin's own Adobe token: DA (admin.da.live) copies and deletes,
-// the Admin API (admin.hlx.page) previews and publishes. Deleting a CloneIt demo goes through the
-// CloneIt worker, whose technical account administers every demo site.
+// the Admin API (admin.hlx.page) previews and publishes. A Helix 6 template uses the Helix 6 API
+// (api.aem.live) for both and keeps its backup in a Helix 6 site. Deleting a CloneIt demo goes through the
+// CloneIt worker (DELETE /clones/<site>), whose technical account administers every demo site.
+import { renderDashboard, summarize } from './dashboard.js';
+
 const DA_SDK_URL = 'https://da.live/nx/utils/sdk.js';
 const DA = 'https://admin.da.live';
 const HELIX = 'https://admin.hlx.page';
+const API = 'https://api.aem.live';
 const ORG = 'scdemos';
-const SITE = 'demo';
-const ROOT = `/${ORG}/${SITE}`;
-const BACKUP = `${ROOT}/.backup`;
-const INFO = `${BACKUP}/backup-info.json`;
-// one row per backup, reset or demo delete; it stays put when the backup is replaced or restored
-const OPS = `${BACKUP}/demo-admin-operations.json`;
+// the Helix 6 site with the backups of the Helix 6 templates, a folder each (demo admins only)
+const BACKUP_SITE = 'demo-backup';
+const demosCount = (n) => `${n} ${n === 1 ? 'demo' : 'demos'}`;
+// Backup and reset work on one template site at a time (useTemplate). Org-wide admin files live in
+// demo-registry (admins only), each template's backup in its own folder there.
+let SITE = '';
+let ROOT = '';
+let BACKUP = '';
+let INFO = '';
+let HLX6 = false;
+// one row per backup, reset or demo delete, org-wide: in demo-registry next to the demo and template sheets
+const OPS = `/${ORG}/demo-registry/demo-admin-operations.json`;
 const OPS_MAX = 200;
-// top-level folders the backup leaves out (and reset leaves alone)
-const SKIP = new Set(['drafts']);
+// top-level folders the backup leaves out (and reset leaves alone); a Helix 6 site lists its trash too
+const SKIP = new Set(['drafts', '.trash']);
 // pages and sheets are previewed and published; media is served from DA
 const PUBLISHABLE = new Set(['html', 'json']);
 const BULK_MAX = 1000;
@@ -23,7 +33,7 @@ const LOCAL_HOSTS = ['localhost', '127.0.0.1'];
 const PREVIEW_RE = /^[a-z][a-z0-9-]{0,43}$/;
 
 /**
- * ?worker=<branch> uses that branch's Preview of the worker (tools/cloneit/README.md, "Branch Previews").
+ * ?worker=<branch> uses that branch's Preview of the worker (workers/cloneit_token/README.md, "Branch Previews").
  * ?worker=<url> is honored only for local testing: a page served locally talking to a local worker.
  */
 function workerUrl() {
@@ -49,11 +59,18 @@ const MESSAGES = {
   user_not_allowed: 'Only demo admins can use this page.',
   demo_admins_only: 'Only demo admins can use this page.',
   no_backup: 'There\'s no backup yet. Back up the demo first.',
+  templates_not_configured: 'No template sites are set up yet (demo-registry/templates).',
   site_is_protected: 'This site is protected and can\'t be deleted.',
   not_a_cloneit_demo: 'This site wasn\'t created with CloneIt, so it can\'t be deleted here.',
   content_source_not_the_demo_folder: 'This site shares content with another site, so it can\'t be deleted here.',
   code_not_the_demo_repo: 'This site isn\'t set up like a CloneIt demo, so it can\'t be deleted here.',
   invalid_site_name: 'That isn\'t a valid demo name.',
+  clone_in_progress: 'This demo is still being created. Delete it once CloneIt has finished.',
+  delete_in_progress: 'This demo is already being deleted.',
+  unpublish_failed: 'Some pages didn\'t unpublish, so nothing was deleted for good. Try the delete again.',
+  unpreview_failed: 'Some pages didn\'t unpreview, so nothing was deleted for good. Try the delete again.',
+  content_not_deleted: 'The demo\'s content is taking long to delete. Try the delete again.',
+  repo_changed: 'The demo\'s GitHub repo was replaced while it was being deleted, so the delete stopped. Check the demo before deleting it again.',
 };
 // errors without their own message, by prefix
 const KINDS = [
@@ -138,9 +155,37 @@ function confirmAction({
   });
 }
 
+// what an operation locks: every action and the template choice (tabs and the demo filter stay usable)
+const CONTROLS = '#tools button:not([role="tab"]), #tools select';
+
 function lock(on) {
   busy = on;
-  document.querySelectorAll('#tools button').forEach((b) => { b.disabled = on; });
+  document.querySelectorAll(CONTROLS).forEach((b) => { b.disabled = on; });
+}
+
+/** Points backup and reset at a template site; a Helix 6 site (the Admin API's ping says so) uses the Helix 6 API. */
+async function useTemplate(site) {
+  const res = await helix(`/ping/${ORG}/${site}`);
+  if (!res.ok) throw new Error(`Couldn't check the template ${site} (${res.status})`);
+  SITE = site;
+  HLX6 = res.headers.has('x-api-upgrade-available');
+  ROOT = `/${ORG}/${SITE}`;
+  BACKUP = HLX6 ? `/${ORG}/${BACKUP_SITE}/${SITE}` : `/${ORG}/demo-registry/backup/${SITE}`;
+  INFO = `${BACKUP}/backup-info.json`;
+  $('backup-folder').textContent = BACKUP.slice(ORG.length + 1);
+  // only DA leaves files out of its listings that a full backup and reset bring along
+  ['backup-full', 'reset-full', 'backup-full-more', 'reset-full-more'].forEach((id) => { $(id).hidden = HLX6; });
+}
+
+/** The template sites (the worker's list); a choice only when there's more than one. */
+async function loadTemplates() {
+  // ?templates=test also lists the templates still in test (the worker shows them to demo admins only)
+  const withTest = new URLSearchParams(window.location.search).get('templates') === 'test';
+  const { templates } = await worker(`templates${withTest ? '?include=test' : ''}`, {}, 'GET');
+  const select = $('template');
+  select.replaceChildren(...templates.map((t) => new Option(`${t.title} (${t.site}${t.status === 'test' ? ', test' : ''})`, t.site)));
+  $('template-field').hidden = templates.length < 2;
+  await useTemplate(templates[0].site);
 }
 
 /**
@@ -166,13 +211,75 @@ async function run(logId, fn, { action, target }) {
   lock(false);
 }
 
-/* ---------- DA ---------- */
+/* ---------- Helix 6 API ---------- */
 
-function da(path, init = {}) {
-  return fetch(`${DA}${path}`, { ...init, headers: { Authorization: `Bearer ${token}`, ...(init.headers || {}) } });
+// The Helix 6 API counts every call to a site, preflights too, and past 10 a second refuses the site's calls
+// for a minute. A call here counts twice: it skips the browser cache (no-store), so Chrome sends a preflight each time.
+// So calls to a site start at most 2.5 a second (5 counted).
+const RATE = 5;
+const pace = new Map(); // site -> { next: when the next call may start, until: no calls before (a 429) }
+
+/**
+ * Calls the Helix 6 API for `site` at that pace. A 429 or a refused preflight waits for the site and tries again.
+ * So do a timeout or server error, and a 401: the API answers it now and then for a token it accepts on the next call.
+ */
+async function paced(site, url, init = {}) {
+  const p = pace.get(site) || { next: 0, until: 0 };
+  pace.set(site, p);
+  for (let attempt = 0; ; attempt += 1) {
+    // other calls take their turn meanwhile, and a 429 can pause the site: look again after each wait
+    while (Math.max(p.next, p.until) > Date.now()) await sleep(Math.max(p.next, p.until) - Date.now());
+    p.next = Date.now() + 2000 / RATE; // the call and its preflight
+    let res;
+    try {
+      res = await fetch(url, { cache: 'no-store', ...init, headers: { Authorization: `Bearer ${token}`, ...(init.headers || {}) } });
+    } catch (e) {
+      // a preflight the API refused (429) fails the call itself
+      if (attempt >= 2) throw e;
+    }
+    const again = !res || [401, 408, 429].includes(res.status) || res.status >= 500;
+    if (!again || attempt >= 2) {
+      // close to the limit (other tabs or authors call the site too): slow down
+      const limit = Number(res.headers.get('x-ratelimit-limit'));
+      if (limit && Number(res.headers.get('x-ratelimit-rate')) >= 0.7 * limit) p.next = Math.max(p.next, Date.now() + 1000);
+      return res;
+    }
+    // the limit pauses the site for retry-after; anything else is tried again shortly
+    p.until = Date.now() + (!res || res.status === 429 ? Number(res?.headers.get('retry-after')) || 60 : 2) * 1000;
+  }
 }
 
+/** A file or folder in a Helix 6 site's Source Bus: `path` is /<org>/<site>/<path in the site>, as in DA. */
+function source(path, init) {
+  const [, org, site, ...rest] = path.split('/');
+  return paced(site, `${API}/${org}/sites/${site}/source/${rest.join('/')}`, init);
+}
+
+/* ---------- DA (the Source Bus for a Helix 6 template) ---------- */
+
+function da(path, init = {}) {
+  // never from the browser cache: DA sends no Cache-Control, so a re-read (the operations log, backup
+  // details) could come back stale, with an old ETag that every conditional write then fails on
+  return fetch(`${DA}${path}`, { cache: 'no-store', ...init, headers: { Authorization: `Bearer ${token}`, ...(init.headers || {}) } });
+}
+
+const readFile = (path) => (HLX6 ? source(path) : da(`/source${path}`));
+
+/** A folder's files and folders, as DA lists them: a file has an `ext`, a missing folder lists empty. */
 async function daList(path) {
+  if (HLX6) {
+    const res = await source(`${path}/`);
+    if (res.status === 404) return [];
+    if (!res.ok) throw new Error(`Couldn't list ${path} (${res.status})`);
+    return (await res.json()).map((e) => {
+      const name = e.name.replace(/\/$/, '');
+      if (e.name.endsWith('/')) return { name, path: `${path}/${name}` };
+      const dot = name.lastIndexOf('.');
+      return {
+        name: name.slice(0, dot), ext: name.slice(dot + 1), path: `${path}/${name}`, lastModified: Date.parse(e['last-modified']),
+      };
+    });
+  }
   const items = [];
   let next = '';
   do {
@@ -200,12 +307,23 @@ async function daWalk(path, top = true, folders = []) {
 
 /** Creates an empty folder (DA keeps a folder that has no files as a marker of its own). */
 async function daCreateFolder(path) {
-  const res = await da(`/source${path}`, { method: 'POST' });
+  const res = HLX6 ? await source(`${path}/`, { method: 'POST' }) : await da(`/source${path}`, { method: 'POST' });
   if (!res.ok) throw new Error(`Couldn't create the folder ${path} (${res.status})`);
 }
 
-/** Copies a file or a whole folder; DA copies a batch per call and answers 206 while more remain. */
+/**
+ * Copies a file or a whole folder; DA copies a batch per call and answers 206 while more remain. The Source Bus
+ * can't copy to another site, so a Helix 6 file is read and written as it is: a PUT keeps a page's `./media_`
+ * images as they are (they're in the template's media bus) and refuses images it would have to fetch.
+ */
 async function daCopy(from, to) {
+  if (HLX6) {
+    const read = await source(from);
+    if (!read.ok) throw new Error(`Couldn't read ${from} (${read.status})`);
+    const res = await source(to, { method: 'PUT', body: await read.blob(), headers: { 'Content-Type': read.headers.get('content-type') } });
+    if (!res.ok) throw new Error(`Couldn't copy ${from} (${res.status}${res.headers.get('x-error') ? `: ${res.headers.get('x-error')}` : ''})`);
+    return;
+  }
   let cont = '';
   for (let i = 0; i < 500; i += 1) {
     const form = new FormData();
@@ -223,8 +341,16 @@ async function daCopy(from, to) {
   throw new Error(`Copying ${from} didn't finish`);
 }
 
-/** Deletes a file or a whole folder; DA deletes a batch per call and answers 206 while more remain. */
-async function daDelete(path) {
+/**
+ * Deletes a file or a whole folder; DA deletes a batch per call and answers 206 while more remain. The Source
+ * Bus moves it to the site's trash, and needs to know a folder is one.
+ */
+async function daDelete(path, folder = false) {
+  if (HLX6) {
+    const res = await source(`${path}${folder ? '/' : ''}`, { method: 'DELETE' });
+    if (res.ok || res.status === 404) return;
+    throw new Error(`Couldn't delete ${path} (${res.status})`);
+  }
   for (let i = 0; i < 500; i += 1) {
     const res = await da(`/source${path}`, { method: 'DELETE' });
     if (res.status === 204 || res.status === 404 || res.status === 200) return;
@@ -237,8 +363,8 @@ async function daDelete(path) {
  * What to copy at the top of `path`: its folders and files (minus SKIP), plus the contents of the hidden
  * folders: `.da` (product settings such as comments and translation) and the `.<page>` folders where DA
  * keeps the images of top-level pages. DA hides those folders from listings and treats a dotted name as a
- * single file, so their contents are copied item by item. The backup's own files (its details and the
- * operations log) are never removed or restored.
+ * single file, so their contents are copied item by item. The backup's details file is never removed or
+ * restored.
  */
 async function topItems(path) {
   const items = (await daList(path)).filter((i) => i.ext || !SKIP.has(i.name));
@@ -246,18 +372,19 @@ async function topItems(path) {
   for (const page of items.filter((i) => i.ext === 'html')) {
     hidden.push(...await daList(`${path}/.${page.name}`));
   }
-  return [...items, ...hidden].filter((i) => i.path !== OPS);
+  return [...items, ...hidden];
 }
 const rel = (path, root) => path.slice(root.length) || '/';
 const isHidden = (path, root) => rel(path, root).split('/').some((part) => part.startsWith('.'));
 
 /**
  * Every file backup and reset handle under `root`, including `.da` and the hidden `.<page>` image folder
- * of every page (DA hides those folders from listings, so each one is listed by name). `folders`
- * collects the folders under `root` that DA lists.
+ * of every page (DA hides those folders from listings, so each one is listed by name; the Source Bus lists
+ * them). `folders` collects the folders under `root` that DA lists.
  */
 async function allFiles(root, folders = []) {
   const files = await daWalk(root, true, folders);
+  if (HLX6) return files.filter((f) => f.path !== INFO);
   files.push(...await daWalk(`${root}/.da`, false));
   const imageFolders = files.filter((f) => f.ext === 'html')
     .map((f) => `${f.path.slice(0, f.path.lastIndexOf('/'))}/.${f.name}`);
@@ -266,11 +393,11 @@ async function allFiles(root, folders = []) {
       .map((folder) => daWalk(folder, false)));
     files.push(...found.flat());
   }
-  return files.filter((f) => f.path !== INFO && f.path !== OPS);
+  return files.filter((f) => f.path !== INFO);
 }
 
 async function readBackupInfo() {
-  const res = await da(`/source${INFO}`);
+  const res = await readFile(INFO);
   if (!res.ok) return null;
   const sheet = await res.json().catch(() => null);
   return sheet?.data?.[0] || null;
@@ -280,9 +407,12 @@ async function writeBackupInfo(info) {
   const sheet = {
     total: 1, limit: 1, offset: 0, data: [info], ':type': 'sheet',
   };
+  const blob = new Blob([JSON.stringify(sheet)], { type: 'application/json' });
   const form = new FormData();
-  form.append('data', new Blob([JSON.stringify(sheet)], { type: 'application/json' }));
-  const res = await da(`/source${INFO}`, { method: 'POST', body: form });
+  form.append('data', blob);
+  const res = HLX6
+    ? await source(INFO, { method: 'PUT', body: blob, headers: { 'Content-Type': 'application/json' } })
+    : await da(`/source${INFO}`, { method: 'POST', body: form });
   if (!res.ok) throw new Error(`Couldn't save the backup details (${res.status})`);
 }
 
@@ -335,6 +465,7 @@ async function logOperation(row) {
 
 function helix(path, init = {}) {
   return fetch(`${HELIX}${path}`, {
+    cache: 'no-store',
     ...init,
     headers: {
       Authorization: `Bearer ${token}`,
@@ -344,21 +475,32 @@ function helix(path, init = {}) {
   });
 }
 
+/** `route` (preview, live, status, …) of the template in the Admin API, or the Helix 6 API for a Helix 6 one. */
+function siteApi(route, path, init = {}) {
+  if (!HLX6) return helix(`/${route}/${ORG}/${SITE}/main${path}`, init);
+  return paced(SITE, `${API}/${ORG}/sites/${SITE}/${route}${path}`, init.body ? { ...init, headers: { 'Content-Type': 'application/json' } } : init);
+}
+// a bulk job's links point at the API that runs it
+const jobApi = (url) => (HLX6 ? paced(SITE, url) : helix(url.replace(HELIX, '')));
+
 /** Starts a bulk job and waits for it; update(text) shows its progress. Returns the stopped job. */
 async function bulk(kind, body, update, label) {
-  const res = await helix(`/${kind}/${ORG}/${SITE}/main/*`, { method: 'POST', body: JSON.stringify(body) });
+  // the Helix 6 API runs a bulk job on the route's root, and in the background only when asked to
+  const res = HLX6
+    ? await siteApi(kind, '/', { method: 'POST', body: JSON.stringify({ ...body, forceAsync: true }) })
+    : await siteApi(kind, '/*', { method: 'POST', body: JSON.stringify(body) });
   if (!res.ok) throw new Error(`${label} didn't start (${res.status}${res.headers.get('x-error') ? `: ${res.headers.get('x-error')}` : ''})`);
   const { links } = await res.json();
   for (let i = 0; i < 900; i += 1) {
     await sleep(2000);
-    const jr = await helix(links.self.replace(HELIX, ''));
+    const jr = await jobApi(links.self);
     const job = jr.ok ? await jr.json() : null;
     const p = job?.progress;
     if (p) update(`${label}: ${p.processed} of ${p.total}`);
     if (job?.state === 'stopped') {
       if (!p?.failed) return [];
       // the paths that failed, from the job's per-page results
-      const dr = await helix(`${links.self.replace(HELIX, '')}/details`);
+      const dr = await jobApi(`${links.self}/details`);
       const details = dr.ok ? await dr.json() : null;
       const failed = (details?.data?.resources || []).filter((r) => r.status >= 400)
         .map((r) => ({ path: r.path, status: r.status }));
@@ -459,7 +601,7 @@ async function inBatches(items, fn, report) {
 async function sameContent(file) {
   const path = rel(file.path, ROOT);
   const [a, b] = await Promise.all([`${ROOT}${path}`, `${BACKUP}${path}`].map(async (p) => {
-    const res = await da(`/source${p}`);
+    const res = await readFile(p);
     if (!res.ok) throw new Error(`Couldn't read ${p} (${res.status})`);
     return new Uint8Array(await res.arrayBuffer());
   }));
@@ -569,7 +711,7 @@ async function backup(step, notes, { full = false } = {}) {
   const dropped = [];
   try {
     await inBatches(gone, async (f) => {
-      await daDelete(f.path);
+      await daDelete(f.path, true);
       dropped.push(rel(f.path, BACKUP));
     }, () => s(`Removed ${dropped.length} of ${gone.length} folders`));
   } finally {
@@ -633,7 +775,7 @@ function pageOf(path) {
 
 /** Whether the live version of `page` is older than `lastModified` (ms), the DA date of a file it shows. */
 async function liveIsOlder(page, lastModified) {
-  const res = await helix(`/status/${ORG}/${SITE}/main${page}`);
+  const res = await siteApi('status', page);
   if (!res.ok) return true;
   const { preview, live } = await res.json();
   // when it was last previewed, and published after that (not the page's own date: a restored image is
@@ -681,11 +823,14 @@ async function reset(step, notes) {
   s(`Backup from ${new Date(info.created).toLocaleString()}`, 'done');
 
   s = step('Comparing the demo with the backup');
-  const demoFolders = [];
+  let demoFolders = [];
   let demo = await allFiles(ROOT, demoFolders);
-  // backups made before .da was included have none: leave the demo's .da alone then
+  // backups made before .da was included have none: leave the demo's .da alone then (the Source Bus lists
+  // the .da folder too)
   if (!saved.some((f) => rel(f.path, BACKUP).startsWith('/.da/'))) {
-    demo = demo.filter((f) => !rel(f.path, ROOT).startsWith('/.da/'));
+    const outsideDa = (f) => !`${rel(f.path, ROOT)}/`.startsWith('/.da/');
+    demo = demo.filter(outsideDa);
+    demoFolders = demoFolders.filter(outsideDa);
   }
   const diff = compare(demo, saved, demoFolders, savedFolders);
   const changed = await contentChanged(diff.edited, (done) => {
@@ -735,7 +880,7 @@ async function reset(step, notes) {
     s = step('Removing what was added since the backup');
     const removed = [];
     const removeFile = async (f) => {
-      await daDelete(f.path);
+      await daDelete(f.path, !f.ext);
       removed.push(rel(f.path, ROOT));
     };
     const report = () => s(`Removed ${removed.length} of ${added.length + addedFolders.length}`);
@@ -794,14 +939,15 @@ async function reset(step, notes) {
  */
 async function republishAll(step, notes) {
   const s = step('Listing pages');
-  const pages = (await daWalk(ROOT)).filter((f) => PUBLISHABLE.has(f.ext)).map(webPath);
+  // the Source Bus lists hidden folders too, which aren't served
+  const pages = (await daWalk(ROOT)).filter((f) => PUBLISHABLE.has(f.ext) && !isHidden(f.path, ROOT)).map(webPath);
   s(`${pages.length} pages and sheets`, 'done');
   const problems = await publishPages(pages, step, notes);
-  const end = problems.length
-    ? `Finished with problems. These pages didn't preview or publish, even on retry: ${problems.join(', ')}.`
-    : `Published all ${pages.length} pages and sheets`;
-  step(end)(end, problems.length ? 'fail' : 'done');
-  return { result: problems.length ? 'problems' : 'ok' };
+  const advice = [];
+  if (problems.length) advice.push(`These pages didn't preview or publish, even on retry: ${problems.join(', ')}.`);
+  const end = advice.length ? `Finished with problems. ${advice.join(' ')}` : `Published all ${pages.length} pages and sheets`;
+  step(end)(end, advice.length ? 'fail' : 'done');
+  return { result: advice.length ? 'problems' : 'ok' };
 }
 
 /**
@@ -889,73 +1035,55 @@ async function fullReset(step, notes) {
 
 /* ---------- CloneIt demos ---------- */
 
-async function worker(path, body = {}) {
+async function worker(path, body = {}, method = 'POST') {
   const res = await fetch(`${WORKER}/${path}`, {
-    method: 'POST',
+    method,
     headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-    body: JSON.stringify(body),
+    body: method === 'POST' ? JSON.stringify(body) : undefined,
   });
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.error || `http_${res.status}`);
+  if (!res.ok) throw Object.assign(new Error(data.error || `http_${res.status}`), { data });
   return data;
 }
 
-async function waitWorkerJob(site, job, update, label) {
-  for (let i = 0; i < 900; i += 1) {
-    await sleep(2000);
-    const st = await worker('admin/job', { site, topic: job.topic, name: job.name });
-    if (st.progress) update(`${label}: ${st.progress.processed} of ${st.progress.total}`);
-    if (st.state === 'stopped') {
-      // stop before anything is deleted for good if pages are still out there
-      if (st.progress?.failed) throw new Error(`${label}: ${st.progress.failed} pages failed. Try the delete again.`);
-      return st;
-    }
-  }
-  throw new Error(`${label} is still running. Try the delete again later.`);
-}
-
+/** The worker deletes the demo (DELETE /clones/<site>); this shows each thing it deleted as it goes. */
 async function deleteClone(site, step, notes) {
-  const call = (name, extra = {}) => worker('admin/delete', { site, step: name, ...extra });
-
-  let s = step('Finding its pages');
-  const scan = await call('scan');
-  if (scan.job) await waitWorkerJob(site, scan.job, s, 'Finding its pages');
-  s('Found its pages', 'done');
-
-  for (const [name, label] of [['unpublish', 'Unpublishing'], ['unpreview', 'Unpreviewing']]) {
-    s = step(label);
-    const r = scan.job ? await call(name, { job: scan.job.name }) : { count: 0, jobs: [] };
-    for (const job of r.jobs || []) {
-      await waitWorkerJob(site, job, s, label);
+  const path = `clones/${encodeURIComponent(site)}`;
+  let job;
+  try {
+    job = await worker(path, {}, 'DELETE');
+  } catch (e) {
+    // already being deleted (e.g. the page was reloaded): follow it from where it is
+    if (e.message !== 'delete_in_progress' || !e.data?.job) throw e;
+    job = e.data.job;
+  }
+  let shown = 0;
+  let current = null;
+  for (let i = 0; i < 1800; i += 1) {
+    const fresh = Math.min(job.lines - shown, job.recent.length);
+    job.recent.slice(job.recent.length - fresh).forEach((line) => {
+      (current || step(line))(line, 'done');
+      current = null;
+      notes.push(`${line}.`);
+    });
+    shown = job.lines;
+    if (job.status === 'failed') throw new Error(job.error);
+    if (job.status === 'done') return;
+    current = current || step(job.message);
+    current(job.count ? `${job.message}: ${job.count}` : job.message);
+    await sleep(2000);
+    // a network blip doesn't stop the delete: look again, a few times
+    for (let tries = 1; ; tries += 1) {
+      try {
+        job = await worker(path, {}, 'GET');
+        break;
+      } catch (e) {
+        if (tries >= 5) throw e;
+        await sleep(2000);
+      }
     }
-    s(`${label}: ${r.count || 0} pages`, 'done');
-    notes.push(`${label}: ${r.count || 0} pages.`);
   }
-
-  s = step('Removing its permissions');
-  const perms = await call('permissions');
-  s(perms.removed?.length ? `Removed permissions for ${perms.removed.join(', ')}` : 'No permissions to remove', 'done');
-  notes.push(perms.removed?.length ? `Removed permissions for ${perms.removed.join(', ')}.` : 'No permissions to remove.');
-
-  s = step('Deleting its content');
-  let more = true;
-  for (let i = 0; i < 20 && more; i += 1) {
-    ({ more } = await call('content'));
-  }
-  if (more) throw new Error(`/${ORG}/${site} still has content. Try the delete again.`);
-  s(`Deleted /${ORG}/${site}`, 'done');
-  notes.push('Deleted its content.');
-
-  s = step('Deleting the site');
-  await call('site');
-  s('Deleted the site', 'done');
-  notes.push('Deleted the site.');
-
-  s = step('Deleting the GitHub repo');
-  await call('repo');
-  s(`Deleted ${ORG}/${site}`, 'done');
-  notes.push('Deleted the GitHub repo.');
-  step(`${site} is deleted`)(`${site} is deleted`, 'done');
+  throw new Error('The delete is still running. Reload the page later to see the demo gone.');
 }
 
 function cell(content) {
@@ -979,6 +1107,7 @@ async function loadClones() {
   const table = $('clones');
   try {
     const { clones } = await worker('admin/clones');
+    loadDashboard(clones);
     const rows = clones.map((c) => {
       const tr = document.createElement('tr');
       const del = document.createElement('button');
@@ -990,7 +1119,9 @@ async function loadClones() {
       del.addEventListener('click', async () => {
         const yes = await confirmAction({
           title: `Delete ${c.site}?`,
-          text: `This unpublishes ${c.site}, deletes its content, site and GitHub repo, and can't be undone.`,
+          text: c.repoGone
+            ? `Its GitHub repo is already gone. This deletes what's left of ${c.site} (pages online, permissions, content, site) and can't be undone.`
+            : `This unpublishes ${c.site}, deletes its content, site and GitHub repo, and can't be undone.`,
           typed: c.site,
           action: 'Delete demo',
         });
@@ -998,8 +1129,11 @@ async function loadClones() {
         await run('clone-log', (step, notes) => deleteClone(c.site, step, notes), { action: 'delete demo', target: c.site });
         loadClones();
       });
+      const name = cell(linkTo(c.liveUrl, c.site));
+      // its repo was deleted by hand (or a delete stopped after it): Delete removes what's left
+      if (c.repoGone) name.append(' ', Object.assign(document.createElement('small'), { textContent: '(repo already deleted)' }));
       tr.append(
-        cell(linkTo(c.liveUrl, c.site)),
+        name,
         cell(c.requester || '—'),
         cell(c.created ? new Date(c.created).toLocaleDateString() : '—'),
         cell(del),
@@ -1008,11 +1142,75 @@ async function loadClones() {
     });
     table.tBodies[0].replaceChildren(...rows);
     table.hidden = !rows.length;
-    status.textContent = rows.length ? `${rows.length} demos` : 'No CloneIt demos.';
+    status.textContent = rows.length ? demosCount(rows.length) : 'No CloneIt demos.';
+    $('clones-count').textContent = rows.length || '';
+    filterClones();
   } catch (e) {
     status.textContent = `Couldn't load the demos: ${say(e.message)}`;
+    $('dashboard-status').textContent = `Couldn't load the dashboard: ${say(e.message)}`;
+    $('dashboard-status').hidden = false;
   }
 }
+
+/** The dashboard, from the demo registry and the partners sheet next to it; `live`: the live demos (CloneIt demos). */
+async function loadDashboard(live) {
+  const status = $('dashboard-status');
+  const sheet = async (name) => {
+    const res = await da(`/source/${ORG}/demo-registry/${name}.json`);
+    if (res.status === 404) return [];
+    if (!res.ok) throw new Error(`da_read_failed_${res.status}`);
+    const json = await res.json();
+    // a single sheet, or several (the first one, as the worker reads them)
+    return json.data || json[json[':names']?.[0]]?.data || [];
+  };
+  try {
+    const [registry, partners] = await Promise.all([sheet('demos'), sheet('partners')]);
+    renderDashboard($('dashboard'), summarize({ registry, partners, live: live.length }));
+    status.hidden = true;
+  } catch (e) {
+    status.textContent = `Couldn't load the dashboard: ${say(e.message)}`;
+    status.hidden = false;
+  }
+}
+
+/** Shows only the demos whose name or requester contains what's typed in Find a demo. */
+function filterClones() {
+  const query = $('clones-filter').value.trim().toLowerCase();
+  const rows = [...$('clones').tBodies[0].rows];
+  rows.forEach((tr) => {
+    // the demo's name and its requester (the first two cells), not its date or the Delete button
+    const text = [...tr.cells].slice(0, 2).map((td) => td.textContent).join(' ').toLowerCase();
+    tr.hidden = !!query && !text.includes(query);
+  });
+  const shown = rows.filter((tr) => !tr.hidden).length;
+  if (rows.length) $('clones-status').textContent = query ? `${shown} of ${demosCount(rows.length)}` : demosCount(rows.length);
+}
+
+/** Tabs: Dashboard, CloneIt demos, and Backup and reset (arrow keys move between them, as in a tab list). */
+function setupTabs() {
+  const tabs = [...document.querySelectorAll('.admin-tabs [role="tab"]')];
+  const select = (tab) => {
+    tabs.forEach((t) => {
+      const on = t === tab;
+      t.setAttribute('aria-selected', String(on));
+      t.tabIndex = on ? 0 : -1;
+      $(t.getAttribute('aria-controls')).hidden = !on;
+    });
+  };
+  tabs.forEach((tab, i) => {
+    tab.addEventListener('click', () => select(tab));
+    tab.addEventListener('keydown', (e) => {
+      const step = { ArrowRight: 1, ArrowLeft: -1 }[e.key];
+      if (!step) return;
+      const next = tabs[(i + step + tabs.length) % tabs.length];
+      select(next);
+      next.focus();
+    });
+  });
+}
+
+$('clones-filter').addEventListener('input', filterClones);
+setupTabs();
 
 /* ---------- start ---------- */
 
@@ -1030,6 +1228,7 @@ async function init() {
     if (!token) throw new Error('sign_in_required');
     if (!await isDemoAdmin()) throw new Error('demo_admins_only');
     ({ email } = await worker('whoami'));
+    await loadTemplates();
     showBackupInfo(await readBackupInfo());
     setStatus('');
     $('tools').hidden = false;
@@ -1039,55 +1238,80 @@ async function init() {
   }
 }
 
-$('backup').addEventListener('click', async () => {
+/**
+ * Locks every control (the template choice too) from a click until its operation ends or is cancelled, so
+ * nothing else starts and the template can't change while the operation reads, confirms and runs.
+ */
+const pinned = (fn) => async () => {
+  document.querySelectorAll(CONTROLS).forEach((b) => { b.disabled = true; });
+  try {
+    await fn();
+  } finally {
+    // run() keeps them locked while it works and unlocks them when done
+    if (!busy) lock(false);
+  }
+};
+
+// nothing can start (or change the template again) until the template's platform and backup are known
+$('template').addEventListener('change', pinned(async () => {
+  try {
+    await useTemplate($('template').value);
+    showBackupInfo(await readBackupInfo());
+  } catch (e) {
+    $('template').value = SITE;
+    setStatus(say(e.message), true);
+  }
+}));
+
+$('backup').addEventListener('click', pinned(async () => {
   const yes = await confirmAction({
-    title: 'Back up the demo?',
+    title: `Back up ${SITE}?`,
     text: 'The backup is updated to match the demo as it is now.',
     action: 'Back up',
   });
   if (yes) run('backup-log', backup, { action: 'backup', target: SITE });
-});
+}));
 
-$('backup-full').addEventListener('click', async () => {
+$('backup-full').addEventListener('click', pinned(async () => {
   const yes = await confirmAction({
-    title: 'Make a full backup?',
+    title: `Make a full backup of ${SITE}?`,
     text: 'The previous backup is removed and every folder of the demo is copied again, so this takes longer than a regular backup. It also picks up files DA doesn\'t list, such as images with more than one dot in their name (except on top-level pages).',
     action: 'Back up everything',
   });
   if (yes) run('backup-log', (step, notes) => backup(step, notes, { full: true }), { action: 'full backup', target: SITE });
-});
+}));
 
-$('reset').addEventListener('click', async () => {
+$('reset').addEventListener('click', pinned(async () => {
   const info = await readBackupInfo();
   if (!info) { progress('reset-log')(say('no_backup'))(say('no_backup'), 'fail'); return; }
   const yes = await confirmAction({
-    title: 'Reset the demo?',
+    title: `Reset ${SITE}?`,
     text: `Everything that changed since the backup from ${new Date(info.created).toLocaleString()} is put back and published again, and pages added since are removed. Those changes are lost. Drafts stay as they are.`,
     typed: SITE,
     action: 'Reset demo',
   });
   if (yes) run('reset-log', reset, { action: 'reset', target: SITE });
-});
+}));
 
-$('reset-full').addEventListener('click', async () => {
+$('reset-full').addEventListener('click', pinned(async () => {
   const info = await readBackupInfo();
   if (!info) { progress('reset-log')(say('no_backup'))(say('no_backup'), 'fail'); return; }
   const yes = await confirmAction({
-    title: 'Make a full reset?',
+    title: `Make a full reset of ${SITE}?`,
     text: `Every folder of the backup from ${new Date(info.created).toLocaleString()} is copied over the demo, files added since are removed, and every page is published again. This takes much longer than a regular reset. Use it when files DA doesn't list, such as images with more than one dot in their name, need to come back.`,
     typed: SITE,
     action: 'Full reset',
   });
   if (yes) run('reset-log', fullReset, { action: 'full reset', target: SITE });
-});
+}));
 
-$('republish').addEventListener('click', async () => {
+$('republish').addEventListener('click', pinned(async () => {
   const yes = await confirmAction({
-    title: 'Republish every page?',
+    title: `Republish every page of ${SITE}?`,
     text: 'Every page and sheet of the demo (except drafts) is previewed and published again as it is in DA now. This takes a few minutes.',
     action: 'Republish',
   });
   if (yes) run('reset-log', republishAll, { action: 'republish all', target: SITE });
-});
+}));
 
 init();
